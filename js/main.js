@@ -14,6 +14,10 @@
   /* Every off-site action opens a new tab so the portfolio is never replaced. */
   var LINK_OUT = ' target="_blank" rel="noopener noreferrer"';
 
+  /* The torn-paper hero (js/rip.js). Created after the page renders; kept here
+     so window.Profile can expose it for manual probing. */
+  var tearEffect = null;
+
   /* Resume is the masthead's standing action (and the hero's, at the top of the
      page). The section rows list the other channels only, so the same button is
      never printed twice in one viewport. */
@@ -797,6 +801,25 @@
     });
   }
 
+  /* The hero panel is a sheet of paper. js/rip.js tears it open to the painting
+     underneath and heals it behind the pointer; the CSS painting stays as the
+     fallback until the canvas is ready. The tear reads the same AVIF/WebP/JPEG
+     trio the stylesheet does, so the hero art is not downloaded twice. */
+  function initTornPaper() {
+    var hero = document.getElementById('top');
+    if (!hero || !window.TornPaper) return;
+    tearEffect = window.TornPaper.create(hero, {
+      top: ['files/painting-hero.avif', 'files/painting-hero.webp', 'files/painting-hero.jpg'],
+      under: 'files/fisherman.jpg',
+      topPos: [0.5, 0.58],   /* PAN[0].pos */
+      underPos: [0.5, 0.5],
+      size: 0.11,
+      life: 1.15,
+      paper: 11,
+      zIndex: -1
+    });
+  }
+
   function init() {
     render();
     buildRail();
@@ -806,6 +829,7 @@
     wireDelegation();
     wireSmoothScroll();
     wireAnchors();
+    initTornPaper();
   }
 
   if (document.readyState === 'loading') {
@@ -821,6 +845,7 @@
     closeDialog: closeDialog,
     openProject: openProject,
     closeProject: closeProject,
-    get lenis() { return scrollEngine ? scrollEngine.lenis : null; }
+    get lenis() { return scrollEngine ? scrollEngine.lenis : null; },
+    get tear() { return tearEffect; }
   };
 })();

@@ -11,6 +11,8 @@ and two actions.
 | Render | `js/main.js` | `/* 0 — hero */` · `'<h1>'` |
 | Render | `js/main.js` | `P.heroLine` · `'<p class="hero-line">'` |
 | Render | `js/main.js` | `'<div class="actions">'` · `See the work →` |
+| Render | `js/main.js` | `initTornPaper()` |
+| Render | `js/rip.js` | `TornPaper` · `create(` |
 | Styles | `css/styles.css` | `.stop--hero {` · `.hero-title {` · `.hero-line, .lede {` |
 | Styles | `css/styles.css` | `.actions {` |
 | Data | `js/data.js` | `name` · `title` · `heroLine` · `social[].url` |
@@ -22,6 +24,11 @@ The hero is `panel()` with `cls: 'stop--hero'`, `side: 'center'`.
 Inside `.copy`: `<h1>` (the page's only h1), `.hero-title`, `.hero-line`, then
 `.actions` holding the `.btn--solid` "See the work →" and a plain `.btn`
 "Resume ↗".
+
+After the render, `initTornPaper()` mounts a WebGL canvas over the panel. The
+front painting is a sheet of paper that the pointer tears open to
+`files/fisherman.jpg`, then heals; the CSS painting is the fallback until the
+canvas is ready. Markup, renderer and styles are unchanged by the effect.
 
 ## Adjust it
 
@@ -41,6 +48,10 @@ Inside `.copy`: `<h1>` (the page's only h1), `.hero-title`, `.hero-line`, then
 - The hero carries `id="top"` so the masthead brand link lands on it, and it is deliberately absent from the rail.
 - The first action is an in-page anchor to `#work`; the second is an external link filled from the first `social` entry, so it is data.
 - The panel is the `center` side with `cls: 'stop--hero'`; its crop, scrim and radius come from the panel page.
+- The tear is decoration: the canvas is `aria-hidden`, binds no keyboard
+  behaviour, stands down for reduced motion, and exposes `window.Profile.tear`
+  for probing. `js/rip.js` must load before `js/main.js` and after Lenis; the
+  script order is guarded in `tests/page.test.mjs`.
 
 ## Traps
 

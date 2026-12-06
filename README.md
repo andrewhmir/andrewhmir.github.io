@@ -4,7 +4,9 @@
 
 A one-page portfolio: a vertical profile painted with two Fernando Amorsolo
 landscapes, with the work, leadership, honours and contact details laid out as
-one ordinary scroll.
+one ordinary scroll. The hero is its own sheet of paper: move the pointer
+across it and the painting tears open to a third Amorsolo, then heals behind
+the pointer.
 
 ![Andrew Alangcao — Software Engineer, over Amorsolo's Planting Rice](files/og-card.jpg)
 
@@ -12,6 +14,7 @@ one ordinary scroll.
 
 | Section | What you'll find |
 |---|---|
+| Hero | The torn-paper reveal — drag, tap or move the pointer to rip the painting open to *Fisherman at Early Dawn II*; it heals behind you |
 | About | A short bio, a portrait, and links to GitHub and LinkedIn |
 | Recently | Dated updates — roles, talks and firsts, newest first |
 | Work | Three categories — Applications, DSH Plugins and Robotics — with three projects each |
@@ -33,6 +36,10 @@ opened it.
 - Two saved Amorsolo paintings supply the art, cropped per section with CSS
   `background-position`. A direction-aware scrim keeps the copy side dark while
   the far side of the painting stays bright.
+- The hero is a WebGL torn-paper reveal ([`js/rip.js`](js/rip.js)) with no
+  dependencies. It reuses the hero's existing AVIF/WebP/JPEG files and one
+  under-painting, heals behind the pointer, and falls back to the CSS painting
+  when WebGL is unavailable.
 - [Lenis](js/vendor/) is vendored locally and adds the smooth wheel glide. Touch,
   the keyboard and reduced motion stay native, and clicking a nav link scrolls
   without changing the URL.
@@ -60,6 +67,7 @@ JS file needs a page refresh (there is no live reload).
 | `css/` | `styles.css` (all styling) and the generated `fonts.css` |
 | `js/data.js` | `PORTFOLIO` — every project, role, award and news item |
 | `js/main.js` | The renderer, rail, project view and shared dialog |
+| `js/rip.js` | The torn-paper hero effect (WebGL, no dependencies) |
 | `js/vendor/` | Lenis 1.3.26, vendored (MIT) |
 | `files/` | Paintings, portrait, photographs, films, posters, fonts and favicon |
 | `tests/` | The static guard and the data checks |
@@ -77,6 +85,9 @@ processing the files.
 - **Two paintings, not one.** A single painting repeated down the page reads as
   wallpaper; alternating a bright field with a darker harvest gives the page a
   rhythm without a third asset.
+- **A sheet of paper, briefly.** The hero can be torn open to a third painting
+  and heals, so the reveal stays an invitation instead of becoming a second
+  page to maintain.
 - **Readability first.** Copy sits on a gradient scrim that is near-opaque on the
   text side and all but clear on the art side. Measured contrast is 8.3–9.8:1
   across section copy and 12.4:1 on the contact card.
@@ -95,6 +106,9 @@ profile, and how the scrims and rail were measured — is in
 
 - Paintings by Fernando Amorsolo y Cueto (1892–1972): *Planting Rice* (1949) and
   a 1934 harvest scene.
+- *Fisherman at Early Dawn II*, the painting the hero tear reveals, is in the
+  Far Eastern University Art Collection — image from the
+  [FEU collection](https://www.feu.edu.ph/feu-art-collection/fisherman-at-early-dawn-ii/).
 - Newsreader and Courier Prime are vendored under the SIL Open Font License 1.1;
   the licence texts are in [`files/fonts/`](files/fonts/).
 - Lenis 1.3.26 is vendored under the MIT licence in [`js/vendor/`](js/vendor/).

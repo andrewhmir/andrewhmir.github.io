@@ -26,6 +26,10 @@ const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
 // Fonts before styles, data before renderer: both orders are load-bearing.
 assert.match(html, /href="css\/fonts\.css"[\s\S]*href="css\/styles\.css"/);
 assert.match(htmlNoComments, /<script src="js\/data\.js"><\/script>\s*<script src="js\/main\.js"><\/script>/);
+// Hero tear: rip.js defines the global the renderer starts, so it sits after
+// Lenis and before the data/renderer pair.
+assert.match(htmlNoComments, /js\/vendor\/lenis\.min\.js[\s\S]*js\/rip\.js[\s\S]*js\/data\.js[\s\S]*js\/main\.js/);
+assert.match(read('js/rip.js'), /global\.TornPaper = \{ create: create/);
 assert.match(html, /<main id="page" class="page"><\/main>/);
 assert.match(html, /<div class="dialog" id="dialog" hidden>/);
 assert.match(html, /role="dialog"/);
