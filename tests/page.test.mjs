@@ -30,6 +30,12 @@ assert.match(htmlNoComments, /<script src="js\/data\.js"><\/script>\s*<script sr
 // Lenis and before the data/renderer pair.
 assert.match(htmlNoComments, /js\/vendor\/lenis\.min\.js[\s\S]*js\/rip\.js[\s\S]*js\/data\.js[\s\S]*js\/main\.js/);
 assert.match(read('js/rip.js'), /global\.TornPaper = \{ create: create/);
+// The tear's canvas is a transparent overlay over the panel's own CSS art, so
+// rip.js must not load a second copy of the front painting.
+assert.match(read('js/rip.js'), /alpha: true/);
+assert.match(read('js/rip.js'), /premultipliedAlpha: true/);
+assert.doesNotMatch(read('js/rip.js'), /painting-hero/);
+assert.doesNotMatch(js, /top:\s*\[/, 'the tear must not load the front painting');
 assert.match(html, /<main id="page" class="page"><\/main>/);
 assert.match(html, /<div class="dialog" id="dialog" hidden>/);
 assert.match(html, /role="dialog"/);

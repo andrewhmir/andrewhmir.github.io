@@ -8,53 +8,72 @@
    tear closes from the tail — the top painting comes back.
 
    Layering, as the shader draws it:
-       1. the front painting            (this file's `top` image)
+       1. the front painting            (the container's own background art)
        2. a paper layer                 (procedural cream + fibres, in-shader)
        3. the painting underneath       (this file's `under` image)
 
-   The whole thing is one WebGL fragment shader: a union-of-circles distance
-   field built from the pointer samples, warped by two octaves of value noise
-   so the tear line never looks like a circle, then shaded as three layers.
-   No textures are generated per frame and no canvas 2D readback happens, so it
-   holds 60 fps on a laptop.
+   How it stays fast
+   -----------------
+   The canvas is a TRANSPARENT OVERLAY, not a copy of the painting. The front
+   sheet is the panel's own CSS art (`.stop::before` on this site), which the
+   browser composites for free and keeps perfectly sharp at any resolution. The
+   canvas only paints where the tear changes the picture — with premultiplied
+   alpha — so most of the viewport is never shaded at all.
+
+   Three more things keep a frame cheap:
+
+     • the tear-edge noise and the warp field are screen-space and static, so
+       they are baked once per resize into two small textures instead of
+       costing ~2500 ALU per pixel per frame;
+     • each pointer sample's radius is computed once in JavaScript (it only
+       depends on the sample's age), so the per-pixel loop is a length and a
+       min;
+     • the canvas is scissored to the dirty union of the trail's circles, and
+       only that rectangle is cleared and drawn. A trail touches a fraction of
+       the viewport, never all of it.
+
+   On top of that the raster scale backs off if frames actually run long
+   (`adaptive`, on by default, never below `minScale`). It scales the TEAR
+   only — the painting stays sharp, because the painting is not in the canvas.
 
    Usage
    -----
      var tear = TornPaper.create(containerEl, {
-       top:     ['files/painting-hero.avif', // the sheet that gets torn
-                 'files/painting-hero.webp',
-                 'files/painting-hero.jpg'],
-       under:   'files/fisherman.jpg',       // what the tear reveals
-       topPos:  [0.5, 0.58],                 // like background-position
-       underPos:[0.5, 0.5],
-       size:    0.11,                        // tear radius ÷ min(w, h)
-       life:    1.15,                        // seconds until a tear fully heals
-       paper:   13,                          // paper rim width, CSS px
-       zIndex:  -1                           // sit behind the panel's copy
+       under:   'files/fisherman.jpg',   // what the tear reveals
+       underPos:[0.5, 0.5],              // like background-position
+       size:    0.11,                    // tear radius ÷ min(w, h)
+       life:    1.15,                    // seconds until a tear fully heals
+       paper:   11,                      // paper rim width, CSS px
+       zIndex:  -1                       // sit behind the panel's copy
      });
 
-   `top` and `under` take one URL or a list in preference order (AVIF, WebP,
-   JPEG): the first one the browser can decode is used, so the hero can reuse
-   the exact file its CSS already chose — and cached — instead of shipping the
-   painting twice.
+   The container must paint the front sheet itself (`background-image` on the
+   panel or a pseudo-element painted below the canvas) and be a stacking
+   context. The canvas is inserted as the first child at `zIndex`; overlays that
+   must sit above the tear (a scrim, the copy) paint after it. `tear.destroy()`
+   removes everything.
 
-   The container must be a stacking context whose background is hidden or
-   transparent (see README.md). `tear.destroy()` removes everything.
+   Touch: on coarse pointers the tear is sized up, the trail sample count is
+   lowered, and the container gets `touch-action: pan-y` so a vertical swipe
+   still scrolls the page while a horizontal swipe tears. A tap opens a hole at
+   the finger; extra fingers and scroll-cancelled strokes are ignored. Pass
+   `touchAction: 'none'` on a non-scrolling, full-screen panel.
 
-   Touch: on coarse pointers the tear is sized up, the raster cap and trail
-   sample count are lowered, and the container gets `touch-action: pan-y` so a
-   vertical swipe still scrolls the page while a horizontal swipe tears. A tap
-   opens a hole at the finger; extra fingers and scroll-cancelled strokes are
-   ignored. Pass `touchAction: 'none'` on a non-scrolling, full-screen panel.
-
-   No dependencies. WebGL1. Falls back silently: if WebGL or the shader fails,
-   `create` returns null and the page keeps whatever fallback art it has.
+   No dependencies. WebGL1, with a slower non-baked fallback if the framebuffer
+   bake is unavailable. Falls back silently: if WebGL or the shader fails,
+   `create` returns null and the page keeps its painted art.
    ========================================================================== */
 
 (function (global) {
   'use strict';
 
   var MAX_POINTS = 40;
+
+  /* Past this distance from the nearest pointer sample the pixel is the plain
+     painting: the shader's early-out and the JS scissor rect agree on it. */
+  var VISIBLE_PAD = 84;
+  /* …plus the warp field's reach (46 / 2 px) and a hair of rounding. */
+  var DIRTY_PAD = VISIBLE_PAD + 26;
 
   var VERT = [
     'attribute vec2 aPos;',
@@ -65,28 +84,18 @@
     '}'
   ].join('\n');
 
-  var FRAG = [
+  var PRECISION = [
     '#ifdef GL_FRAGMENT_PRECISION_HIGH',
     'precision highp float;',
     '#else',
     'precision mediump float;',
-    '#endif',
-    '',
-    'varying vec2 vUv;',
-    '',
-    'uniform vec2  uRes;       /* canvas size in CSS px */',
-    'uniform float uTime;      /* seconds since start */',
-    'uniform float uLife;      /* seconds until a tear heals */',
-    'uniform float uPaperW;    /* paper rim width, CSS px */',
-    'uniform float uSeed;',
-    'uniform vec3  uPaperCol;',
-    'uniform sampler2D uTop;',
-    'uniform sampler2D uBottom;',
-    'uniform vec4  uTopRect;   /* cover-fit: x, y, w, h in CSS px */',
-    'uniform vec4  uBotRect;',
-    'uniform vec4  uPts[' + MAX_POINTS + ']; /* x, y, birth(s), radius */',
-    'uniform int   uCount;',
-    '',
+    '#endif'
+  ].join('\n');
+
+  /* ---- the noise ---------------------------------------------------------
+     Pure functions of position and seed, so they can be evaluated once into a
+     texture and sampled for a fraction of the cost. */
+  var NOISE_GLSL = [
     'float hash21(vec2 p) {',
     '  p = fract(p * vec2(123.34, 456.21));',
     '  p += dot(p, p + 45.32);',
@@ -118,113 +127,196 @@
     '/* Sharp-crested noise: the crease in the middle reads as a paper bite. */',
     'float ridge(vec2 p) {',
     '  return 1.0 - abs(vnoise(p) * 2.0 - 1.0);',
-    '}',
+    '}'
+  ].join('\n');
+
+  /* ---- the bake pass -----------------------------------------------------
+     Once per resize: the tear-edge wobble and the warp field are rendered into
+     two textures. R = (e1 wobble + 64) / 128, G = (e2 wobble + 64) / 128,
+     B = (b2 wobble + 8) / 16; mode 1 writes the warp as (w + 0.5). */
+  var FRAG_BAKE = [
+    PRECISION,
     '',
-    '/* Union of the pointer samples, each a circle that grows in fast and then',
-    '   shrinks away as it ages, so the tear closes from its tail. */',
-    'float tearDist(vec2 p) {',
-    '  float raw = 4096.0;',
-    '  for (int i = 0; i < ' + MAX_POINTS + '; i++) {',
-    '    if (i >= uCount) break;',
-    '    vec4 pt = uPts[i];',
-    '    float age = uTime - pt.z;',
-    '    float t = clamp(age / uLife, 0.0, 1.0);',
-    '    float grow = smoothstep(0.0, 0.03, age);',
-    '    float keep = 1.0 - smoothstep(0.62, 1.0, t);',
-    '    float r = pt.w * grow * (0.08 + 0.92 * keep);',
-    '    raw = min(raw, length(p - pt.xy) - r);',
-    '  }',
-    '  return raw;',
-    '}',
+    'varying vec2 vUv;',
+    'uniform vec2  uRes;',
+    'uniform float uSeed;',
+    'uniform int   uMode;',
     '',
-    '/* The paper layer: warm stock, mottled, with long fibres running through it. */',
-    '/* The paper layer: warm stock, mottled, with fibres running through it. */',
-    'vec3 paperTex(vec2 p) {',
-    '  float m = fbm(p * vec2(0.018, 0.022) + uSeed + 7.0);',
-    '  float g = fbm(p * vec2(0.420, 0.480) + uSeed + 3.0);',
-    '  float f = fbm(vec2(p.x * 0.008, p.y * 0.140) + uSeed + 21.0);',
-    '  float s = ridge(vec2(p.x * 0.550, p.y * 0.028) + uSeed + 9.0);',
-    '  vec3 c = uPaperCol;',
-    '  c *= 0.80 + 0.34 * m;',
-    '  c *= 0.88 + 0.22 * g;',
-    '  c += vec3(0.070, 0.055, 0.040) * (f - 0.5);',
-    '  c += vec3(0.045, 0.040, 0.030) * (s - 0.5);',
-    '  float q = fbm(p * vec2(0.850, 0.950) + uSeed + 61.0);',
-    '  c *= 0.93 + 0.14 * q;',
-    '  return c;',
-    '}',
+    NOISE_GLSL,
     '',
     'void main() {',
     '  vec2 p = vec2(vUv.x, 1.0 - vUv.y) * uRes;',
-    '  vec3 cTop = texture2D(uTop, (p - uTopRect.xy) / uTopRect.zw).rgb;',
-    '',
-    '  /* Warp the pointer field itself so the whole tear wanders like a hand',
-    '     pulled it, instead of tracing the pointer exactly. */',
-    '  vec2 warp = vec2(fbm(p * 0.0034 + 2.0), fbm(p * 0.0034 + 9.0)) - 0.5;',
-    '  float raw = tearDist(p + warp * 46.0);',
-    '  if (raw > 220.0) { gl_FragColor = vec4(cTop, 1.0); return; }',
-    '',
-    '  vec3 cBot = texture2D(uBottom, (p - uBotRect.xy) / uBotRect.zw).rgb;',
-    '',
-    '  /* The tear line: the union field, pushed around by three bands of noise.',
-    '     Broad for the shape, ridged for the bites, fine for the fibres. */',
-    '  float n1 = fbm(p * vec2(0.0060, 0.0100) + uSeed);',
-    '  float n2 = fbm(p * vec2(0.0300, 0.0400) + uSeed + 41.0);',
-    '  float n3 = fbm(p * vec2(0.1100, 0.1400) + uSeed + 5.0);',
-    '  float e1 = raw + (n1 - 0.5) * 36.0 + (n2 - 0.5) * 13.0 + (n3 - 0.5) * 5.0;',
-    '',
-    '  /* The paper sheet below is torn a little deeper, on its own ragged line. */',
-    '  float m1 = fbm(p * vec2(0.0070, 0.0115) + uSeed + 27.0);',
-    '  float m2 = fbm(p * vec2(0.0330, 0.0450) + uSeed + 13.0);',
-    '  float m3 = fbm(p * vec2(0.1200, 0.1500) + uSeed + 17.0);',
-    '  float e2 = raw + uPaperW + (m1 - 0.5) * 26.0 + (m2 - 0.5) * 10.0 + (m3 - 0.5) * 4.0;',
-    '',
-    '  /* Three edges, three layers: the front painting is mounted on a sheet of',
-    '     paper (band A), below it is a second sheet (band B), below that the',
-    '     painting. Each torn edge is its own noisy line. */',
-    '  float b2 = e1 + 3.2 + (fbm(p * vec2(0.060, 0.080) + uSeed + 55.0) - 0.5) * 7.0;',
-    '',
-    '  float mFront = smoothstep(-0.8, 0.8, e1);',
-    '  float below  = 1.0 - mFront;',
-    '  float a2 = smoothstep(-0.8, 0.8, b2);',
-    '  float a3 = smoothstep(-0.8, 0.8, e2);',
-    '  float mBandA = below * a2;',
-    '  float mBandB = below * (1.0 - a2) * a3;',
-    '  float mBot   = below * (1.0 - a2) * (1.0 - a3);',
-    '',
-    '  /* How far into the tear each lower layer sits, in CSS px. */',
-    '  float dFront = max(-e1, 0.0);',
-    '  float dBack  = max(-b2, 0.0);',
-    '  float dPaper = max(e2, 0.0);',
-    '',
-    '  vec3 stock = paperTex(p);',
-    '  /* band A: the painted sheet’s own backing, catching the light */',
-    '  vec3 paperA = stock * 1.00;',
-    '  paperA += vec3(0.035, 0.030, 0.020) * exp(-dFront / 1.4);',
-    '  /* band B: the paper sheet below, in the shadow of the sheet above */',
-    '  vec3 paperB = stock * 1.06;',
-    '  paperB *= 1.0 - 0.50 * exp(-dBack / 1.1);',
-    '  paperB += vec3(0.20, 0.17, 0.125) * exp(-dPaper / 1.3);',
-    '  /* the faded top surface of the lower sheet */',
-    '  paperB *= 0.96 + 0.10 * smoothstep(0.0, 8.0, dBack);',
-    '',
-    '  vec3 topC = cTop;',
-    '  /* a thin peeled-fibre lip on the front sheet, just inside the tear */',
-    '  float lip = (1.0 - smoothstep(0.0, 1.6, e1)) * mFront;',
-    '  topC = mix(topC, vec3(0.95, 0.92, 0.84), 0.38 * lip);',
-    '  topC *= 1.0 - 0.12 * exp(-max(e1, 0.0) / 14.0) * mFront;',
-    '',
-    '  vec3 botC = cBot;',
-    '  /* contact shadow of the paper edge on the painting underneath */',
-    '  float shPaper  = exp(-max(-e2, 0.0) / 9.0) * mBot;',
-    '  float shFront2 = exp(-max(-e1, 0.0) / 90.0) * mBot;',
-    '  botC *= 1.0 - 0.45 * shPaper;',
-    '  botC *= 1.0 - 0.12 * shFront2;',
-    '',
-    '  vec3 col = topC * mFront + paperA * mBandA + paperB * mBandB + botC * mBot;',
-    '  gl_FragColor = vec4(col, 1.0);',
+    '  if (uMode == 0) {',
+    '    float n1 = fbm(p * vec2(0.0060, 0.0100) + uSeed);',
+    '    float n2 = fbm(p * vec2(0.0300, 0.0400) + uSeed + 41.0);',
+    '    float n3 = fbm(p * vec2(0.1100, 0.1400) + uSeed + 5.0);',
+    '    float e1 = (n1 - 0.5) * 36.0 + (n2 - 0.5) * 13.0 + (n3 - 0.5) * 5.0;',
+    '    float m1 = fbm(p * vec2(0.0070, 0.0115) + uSeed + 27.0);',
+    '    float m2 = fbm(p * vec2(0.0330, 0.0450) + uSeed + 13.0);',
+    '    float m3 = fbm(p * vec2(0.1200, 0.1500) + uSeed + 17.0);',
+    '    float e2 = (m1 - 0.5) * 26.0 + (m2 - 0.5) * 10.0 + (m3 - 0.5) * 4.0;',
+    '    float b2 = (fbm(p * vec2(0.060, 0.080) + uSeed + 55.0) - 0.5) * 7.0;',
+    '    gl_FragColor = vec4((e1 + 64.0) / 128.0,',
+    '                        (e2 + 64.0) / 128.0,',
+    '                        (b2 + 8.0) / 16.0,',
+    '                        1.0);',
+    '  } else {',
+    '    vec2 w = vec2(fbm(p * 0.0034 + 2.0), fbm(p * 0.0034 + 9.0)) - 0.5;',
+    '    gl_FragColor = vec4(w + 0.5, 0.0, 1.0);',
+    '  }',
     '}'
   ].join('\n');
+
+  /* ---- the draw pass -----------------------------------------------------
+     Output is premultiplied alpha: the browser composites it over the panel's
+     own painting, so the shader never samples or copies the front sheet. */
+  function fragDraw(baked) {
+    var warp;
+    var edges;
+    if (baked) {
+      warp = [
+        '  /* Warp the pointer field itself so the whole tear wanders like a hand',
+        '     pulled it, instead of tracing the pointer exactly. */',
+        '  vec2 warp = (texture2D(uWarp, uv).xy - 0.5) * 46.0;',
+        '  float raw = tearDist(p + warp);'
+      ];
+      edges = [
+        '  vec4 nz = texture2D(uNoise, uv);',
+        '  float e1 = raw + (nz.x * 128.0 - 64.0);',
+        '  float e2 = raw + uPaperW + (nz.y * 128.0 - 64.0);',
+        '',
+        '  /* The paper sheet below is torn a little deeper, on its own ragged line. */',
+        '  float b2 = e1 + 3.2 + (nz.z * 16.0 - 8.0);'
+      ];
+    } else {
+      warp = [
+        '  vec2 warp = vec2(fbm(p * 0.0034 + 2.0), fbm(p * 0.0034 + 9.0)) - 0.5;',
+        '  float raw = tearDist(p + warp * 46.0);'
+      ];
+      edges = [
+        '  float n1 = fbm(p * vec2(0.0060, 0.0100) + uSeed);',
+        '  float n2 = fbm(p * vec2(0.0300, 0.0400) + uSeed + 41.0);',
+        '  float n3 = fbm(p * vec2(0.1100, 0.1400) + uSeed + 5.0);',
+        '  float e1 = raw + (n1 - 0.5) * 36.0 + (n2 - 0.5) * 13.0 + (n3 - 0.5) * 5.0;',
+        '',
+        '  float m1 = fbm(p * vec2(0.0070, 0.0115) + uSeed + 27.0);',
+        '  float m2 = fbm(p * vec2(0.0330, 0.0450) + uSeed + 13.0);',
+        '  float m3 = fbm(p * vec2(0.1200, 0.1500) + uSeed + 17.0);',
+        '  float e2 = raw + uPaperW + (m1 - 0.5) * 26.0 + (m2 - 0.5) * 10.0 + (m3 - 0.5) * 4.0;',
+        '',
+        '  float b2 = e1 + 3.2 + (fbm(p * vec2(0.060, 0.080) + uSeed + 55.0) - 0.5) * 7.0;'
+      ];
+    }
+
+    return [
+      PRECISION,
+      '',
+      'varying vec2 vUv;',
+      '',
+      'uniform vec2  uRes;       /* canvas size in CSS px */',
+      'uniform float uPaperW;    /* paper rim width, CSS px */',
+      'uniform float uSeed;',
+      'uniform vec3  uPaperCol;',
+      'uniform sampler2D uBottom;',
+      'uniform sampler2D uNoise;  /* baked tear-edge wobble */',
+      'uniform sampler2D uWarp;   /* baked warp field */',
+      'uniform vec4  uBotRect;    /* cover-fit: x, y, w, h in CSS px */',
+      'uniform vec4  uPts[' + MAX_POINTS + ']; /* x, y, radius, unused */',
+      'uniform int   uCount;',
+      '',
+      NOISE_GLSL,
+      '',
+      '/* Union of the pointer samples, each a circle that grows in fast and then',
+      '   shrinks away as it ages, so the tear closes from its tail. The radius',
+      '   is already final — JavaScript did the ageing. */',
+      'float tearDist(vec2 p) {',
+      '  float raw = 4096.0;',
+      '  for (int i = 0; i < ' + MAX_POINTS + '; i++) {',
+      '    if (i >= uCount) break;',
+      '    vec4 pt = uPts[i];',
+      '    raw = min(raw, length(p - pt.xy) - pt.z);',
+      '  }',
+      '  return raw;',
+      '}',
+      '',
+      '/* The paper layer: warm stock, mottled, with fibres running through it. */',
+      'vec3 paperTex(vec2 p) {',
+      '  float m = fbm(p * vec2(0.018, 0.022) + uSeed + 7.0);',
+      '  float g = fbm(p * vec2(0.420, 0.480) + uSeed + 3.0);',
+      '  float f = fbm(vec2(p.x * 0.008, p.y * 0.140) + uSeed + 21.0);',
+      '  float s = ridge(vec2(p.x * 0.550, p.y * 0.028) + uSeed + 9.0);',
+      '  vec3 c = uPaperCol;',
+      '  c *= 0.80 + 0.34 * m;',
+      '  c *= 0.88 + 0.22 * g;',
+      '  c += vec3(0.070, 0.055, 0.040) * (f - 0.5);',
+      '  c += vec3(0.045, 0.040, 0.030) * (s - 0.5);',
+      '  float q = fbm(p * vec2(0.850, 0.950) + uSeed + 61.0);',
+      '  c *= 0.93 + 0.14 * q;',
+      '  return c;',
+      '}',
+      '',
+      'void main() {',
+      '  vec2 p = vec2(vUv.x, 1.0 - vUv.y) * uRes;',
+      '  vec2 uv = vUv;   /* the bake wrote p = (vUv.x, 1 - vUv.y) to this row */',
+      ''
+    ].concat(warp).concat([
+      '  if (raw > ' + VISIBLE_PAD.toFixed(1) + ') { gl_FragColor = vec4(0.0); return; }',
+      '',
+      ''
+    ]).concat(edges).concat([
+      '',
+      '  /* Three edges, three layers: the front painting is mounted on a sheet of',
+      '     paper (band A), below it is a second sheet (band B), below that the',
+      '     painting. Each torn edge is its own noisy line. */',
+      '  float mFront = smoothstep(-0.8, 0.8, e1);',
+      '  float below  = 1.0 - mFront;',
+      '  float a2 = smoothstep(-0.8, 0.8, b2);',
+      '  float a3 = smoothstep(-0.8, 0.8, e2);',
+      '  float mBandA = below * a2;',
+      '  float mBandB = below * (1.0 - a2) * a3;',
+      '  float mBot   = below * (1.0 - a2) * (1.0 - a3);',
+      '',
+      '  /* How far into the tear each lower layer sits, in CSS px. */',
+      '  float dFront = max(-e1, 0.0);',
+      '  float dBack  = max(-b2, 0.0);',
+      '  float dPaper = max(e2, 0.0);',
+      '',
+      '  /* The paper is only visible in the two rims: skip the fibres elsewhere. */',
+      '  vec3 stock = vec3(0.0);',
+      '  if (mBandA + mBandB > 0.002) stock = paperTex(p);',
+      '  /* band A: the painted sheet’s own backing, catching the light */',
+      '  vec3 paperA = stock * 1.00;',
+      '  paperA += vec3(0.035, 0.030, 0.020) * exp(-dFront / 1.4);',
+      '  /* band B: the paper sheet below, in the shadow of the sheet above */',
+      '  vec3 paperB = stock * 1.06;',
+      '  paperB *= 1.0 - 0.50 * exp(-dBack / 1.1);',
+      '  paperB += vec3(0.20, 0.17, 0.125) * exp(-dPaper / 1.3);',
+      '  /* the faded top surface of the lower sheet */',
+      '  paperB *= 0.96 + 0.10 * smoothstep(0.0, 8.0, dBack);',
+      '',
+      '  vec3 content = paperA * mBandA + paperB * mBandB;',
+      '  if (mBot > 0.002) {',
+      '    vec3 botC = texture2D(uBottom, (p - uBotRect.xy) / uBotRect.zw).rgb;',
+      '    /* contact shadow of the paper edge on the painting underneath */',
+      '    float shPaper  = exp(-max(-e2, 0.0) / 9.0) * mBot;',
+      '    float shFront2 = exp(-max(-e1, 0.0) / 90.0) * mBot;',
+      '    botC *= 1.0 - 0.45 * shPaper;',
+      '    botC *= 1.0 - 0.12 * shFront2;',
+      '    content += botC * mBot;',
+      '  }',
+      '',
+      '  /* The front sheet keeps a thin peeled-fibre lip and a soft contact',
+      '     shadow. Both are painted as an overlay on the CSS painting instead of',
+      '     mixing with a sampled copy of it: alpha does the blending for free. */',
+      '  float lip = (1.0 - smoothstep(0.0, 1.6, e1)) * mFront;',
+      '  float dark = 0.12 * exp(-max(e1, 0.0) / 14.0) * mFront;',
+      '  float dTop = mFront * (1.0 - dark) * (1.0 - 0.38 * lip);',
+      '  float alpha = 1.0 - dTop;',
+      '  vec3 rgb = content * below + vec3(0.95, 0.92, 0.84) * (0.38 * lip) * (1.0 - dark);',
+      '  gl_FragColor = vec4(rgb, alpha);',
+      '}'
+    ]).join('\n');
+  }
 
   function compile(gl, type, source) {
     var shader = gl.createShader(type);
@@ -261,6 +353,12 @@
     return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255];
   }
 
+  function smoothstep(edge0, edge1, x) {
+    var t = (x - edge0) / (edge1 - edge0);
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    return t * t * (3 - 2 * t);
+  }
+
   function create(container, options) {
     if (!container) throw new Error('TornPaper.create: container is required');
 
@@ -276,9 +374,7 @@
     if (options && typeof options.coarse === 'boolean') coarse = options.coarse;
 
     var o = {
-      top: null,
       under: null,
-      topPos: [0.5, 0.5],
       underPos: [0.5, 0.5],
       size: coarse ? 0.15 : 0.11,
       life: 1.15,
@@ -290,6 +386,8 @@
       maxPixels: coarse ? 2400000 : 3600000,
       maxPoints: coarse ? 32 : 40,
       touchScale: 1.25,          // touch only: the finger needs a wider tear
+      adaptive: true,            // back the raster scale off if frames run long
+      minScale: 0.65,
       touchAction: 'pan-y',
       interactive: true,
       respectReducedMotion: true,
@@ -332,14 +430,15 @@
     try {
       gl = canvas.getContext('webgl', {
         antialias: false,
-        alpha: false,
+        alpha: true,                 /* the painting behind shows through */
+        premultipliedAlpha: true,    /* the shader writes premultiplied r,g,b */
         depth: false,
         stencil: false,
-        premultipliedAlpha: false,
         preserveDrawingBuffer: false,
         powerPreference: 'high-performance'
       }) || canvas.getContext('experimental-webgl', {
-        antialias: false, alpha: false, depth: false, stencil: false
+        antialias: false, alpha: true, premultipliedAlpha: true,
+        depth: false, stencil: false
       });
     } catch (err) { gl = null; }
 
@@ -349,64 +448,140 @@
       return null;
     }
 
-    var program;
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 0);
+
+    /* ---- the baked fields, if this GPU can render to a texture --------- */
+
+    var noiseTex = gl.createTexture();
+    var warpTex = gl.createTexture();
+    var fbo = gl.createFramebuffer();
+    var bakeOk = false;
+
+    function prepareTex(tex) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return tex;
+    }
+
+    function sizeTex(tex, w, h) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      return tex;
+    }
+
+    if (noiseTex && warpTex && fbo) {
+      try {
+        prepareTex(noiseTex);
+        sizeTex(noiseTex, 2, 2);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+          gl.TEXTURE_2D, noiseTex, 0);
+        bakeOk = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      } catch (err) { bakeOk = false; }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
+    var drawProgram = null;
+    var bakeProgram = null;
     try {
-      program = link(gl, VERT, FRAG);
+      drawProgram = link(gl, VERT, fragDraw(bakeOk));
+      if (bakeOk) bakeProgram = link(gl, VERT, FRAG_BAKE);
     } catch (err) {
+      if (drawProgram) gl.deleteProgram(drawProgram);
+      if (bakeOk) {
+        gl.deleteTexture(noiseTex);
+        gl.deleteTexture(warpTex);
+        gl.deleteFramebuffer(fbo);
+      }
       canvas.parentNode && canvas.parentNode.removeChild(canvas);
       if (o.onError) o.onError(err);
       return null;
     }
 
-    gl.useProgram(program);
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.BLEND);
+    gl.useProgram(drawProgram);
 
-    var buffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    /* ---- the full-screen quad ------------------------------------------ */
+
+    var quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
       -1, -1, 1, -1, -1, 1, 1, 1
     ]), gl.STATIC_DRAW);
-    var aPos = gl.getAttribLocation(program, 'aPos');
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 
-    var U = {};
-    ['uRes', 'uTime', 'uLife', 'uPaperW', 'uSeed', 'uPaperCol',
-      'uTop', 'uBottom', 'uTopRect', 'uBotRect', 'uPts', 'uCount'
-    ].forEach(function (name) {
-      U[name] = gl.getUniformLocation(program, name);
-    });
-    if (U.uPts === null) U.uPts = gl.getUniformLocation(program, 'uPts[0]');
+    /* Vertex attribute state is global in WebGL1, so re-point it per program. */
+    function bindQuad(program) {
+      var loc = gl.getAttribLocation(program, 'aPos');
+      gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    }
+
+    /* Uniforms belong to a program: every uniform write happens with the draw
+       program bound, or the value silently goes nowhere (or errors). */
+    function useDrawProgram() {
+      gl.useProgram(drawProgram);
+      bindQuad(drawProgram);
+    }
+
+    function findUniforms(program, names) {
+      var out = {};
+      for (var i = 0; i < names.length; i++) {
+        out[names[i]] = gl.getUniformLocation(program, names[i]);
+      }
+      if (out.uPts === null) out.uPts = gl.getUniformLocation(program, 'uPts[0]');
+      return out;
+    }
+
+    var U = findUniforms(drawProgram, [
+      'uRes', 'uPaperW', 'uSeed', 'uPaperCol', 'uBotRect',
+      'uBottom', 'uNoise', 'uWarp', 'uPts', 'uCount'
+    ]);
+    var BU = bakeProgram ? findUniforms(bakeProgram, ['uRes', 'uSeed', 'uMode']) : null;
 
     /* ---- options → uniforms -------------------------------------------- */
 
     var paperRgb = hexToRgb(o.paperColor);
-    gl.uniform3f(U.uPaperCol, paperRgb[0], paperRgb[1], paperRgb[2]);
-    gl.uniform1f(U.uSeed, o.seed * 1.7);
-    gl.uniform1f(U.uLife, o.life);
-    gl.uniform1f(U.uPaperW, o.paper);
-    gl.uniform1i(U.uTop, 0);
-    gl.uniform1i(U.uBottom, 1);
-    gl.uniform1i(U.uCount, 0);
+    var seedValue = o.seed * 1.7;
+    if (U.uPaperCol) gl.uniform3f(U.uPaperCol, paperRgb[0], paperRgb[1], paperRgb[2]);
+    if (U.uSeed) gl.uniform1f(U.uSeed, seedValue);
+    if (U.uPaperW) gl.uniform1f(U.uPaperW, o.paper);
+    if (U.uBottom) gl.uniform1i(U.uBottom, 0);
+    if (U.uNoise) gl.uniform1i(U.uNoise, 1);
+    if (U.uWarp) gl.uniform1i(U.uWarp, 2);
+    if (U.uCount) gl.uniform1i(U.uCount, 0);
 
     /* ---- state ---------------------------------------------------------- */
 
     var ptsBuf = new Float32Array(MAX_POINTS * 4);
-    var points = [];            // live: { x, y, t (birth s), r }
-    var stillPts = null;        // set by renderStill()
-    var fixedTime = null;       // set by renderStill(); null = wall clock
+    var cap = pointCap;
+    var sx = new Float32Array(cap), sy = new Float32Array(cap);
+    var st = new Float32Array(cap), sr = new Float32Array(cap);
+    var head = 0, count = 0, drawn = 0;
+    var stillPts = [];            // [{ x, y, age, radius }] while frozen
+    var fixedTime = null;
     var t0 = (global.performance && global.performance.now)
       ? global.performance.now() : Date.now();
     var cw = 0, ch = 0, dpr = 1, baseR = 90;
-    var topImg = null, underImg = null;
-    var topTex = null, underTex = null;
+    var renderScale = 1;
+    var underImg = null, underTex = null;
     var ready = false, destroyed = false;
     var rafId = 0, running = false;
-    var last = null;            // last live pointer sample
+    var last = null;              // last live pointer sample
     var lastEvent = null;
-    var activePointer = null;   // pointerId of the finger that owns the stroke
-    var visible = true;         // IntersectionObserver state
+    var activePointer = null;
+    var visible = true;
+    var prevDirty = null;         // CSS-px { x0, y0, x1, y1 } of the last frame
+    var lastFrame = 0, slowRun = 0, fastRun = 0;
+    var hint = null;
+    var bakeW = 0, bakeH = 0, warpW = 0, warpH = 0;
 
     function now() {
       return (global.performance && global.performance.now)
@@ -417,13 +592,21 @@
       return fixedTime !== null ? fixedTime : (now() - t0) / 1000;
     }
 
+    function radiusAt(base, age) {
+      var u = age / o.life;
+      u = u < 0 ? 0 : (u > 1 ? 1 : u);
+      var grow = smoothstep(0, 0.03, age);
+      var keep = 1 - smoothstep(0.62, 1, u);
+      return base * grow * (0.08 + 0.92 * keep);
+    }
+
     /* ---- size and cover rectangles ------------------------------------- */
 
-    function dprCap() {
+    function dprCap(w, h) {
       var d = Math.min(global.devicePixelRatio || 1, o.maxDpr);
       /* keep the raster under a sane pixel budget on 4K / HiDPI screens */
-      if (cw * ch * d * d > o.maxPixels) {
-        d = Math.max(1, Math.sqrt(o.maxPixels / (cw * ch)));
+      if (w * h * d * d > o.maxPixels) {
+        d = Math.max(1, Math.sqrt(o.maxPixels / (w * h)));
       }
       return d;
     }
@@ -438,10 +621,9 @@
     }
 
     function updateRects() {
-      if (!topImg || !underImg) return;
-      var r = coverRect(topImg, o.topPos);
-      gl.uniform4f(U.uTopRect, r[0], r[1], r[2], r[3]);
-      r = coverRect(underImg, o.underPos);
+      if (!underImg || !U.uBotRect) return;
+      useDrawProgram();
+      var r = coverRect(underImg, o.underPos);
       gl.uniform4f(U.uBotRect, r[0], r[1], r[2], r[3]);
     }
 
@@ -451,21 +633,94 @@
         Math.min(160, Math.min(cw, ch) * o.size * scale));
     }
 
+    function applySize() {
+      canvas.width = Math.max(1, Math.round(cw * dpr * renderScale));
+      canvas.height = Math.max(1, Math.round(ch * dpr * renderScale));
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+
+    /* Samplers live on fixed units; every bake rebinds the targets, so put the
+       draw textures back afterwards. */
+    function bindDrawTextures() {
+      if (underTex) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, underTex);
+      }
+      if (bakeOk) {
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, noiseTex);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, warpTex);
+      }
+    }
+
+    /* ---- baked noise fields -------------------------------------------- */
+
+    function bakeFields() {
+      if (!bakeOk || !bakeProgram || !gl) return;
+      if (cw < 2 || ch < 2) return;
+
+      gl.disable(gl.SCISSOR_TEST);
+
+      /* The tear-edge wobble needs about a CSS pixel of detail; the warp is a
+         ~300 px field, so an eighth of the canvas is plenty. Both are capped so
+         a 4K window does not allocate tens of megabytes of texture. */
+      var target = 520000;
+      var bs = Math.min(1, Math.max(0.28, Math.sqrt(target / (cw * ch))));
+      var bw = Math.max(8, Math.round(cw * bs));
+      var bh = Math.max(8, Math.round(ch * bs));
+      if (bw !== bakeW || bh !== bakeH) {
+        sizeTex(prepareTex(noiseTex), bw, bh);
+        bakeW = bw; bakeH = bh;
+      }
+      var ww = Math.max(8, Math.round(cw / 8));
+      var wh = Math.max(8, Math.round(ch / 8));
+      if (ww !== warpW || wh !== warpH) {
+        sizeTex(prepareTex(warpTex), ww, wh);
+        warpW = ww; warpH = wh;
+      }
+
+      gl.useProgram(bakeProgram);
+      bindQuad(bakeProgram);
+      if (BU.uRes) gl.uniform2f(BU.uRes, cw, ch);
+      if (BU.uSeed) gl.uniform1f(BU.uSeed, seedValue);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D, noiseTex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+        gl.viewport(0, 0, bakeW, bakeH);
+        if (BU.uMode) gl.uniform1i(BU.uMode, 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D, warpTex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+        gl.viewport(0, 0, warpW, warpH);
+        if (BU.uMode) gl.uniform1i(BU.uMode, 1);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      useDrawProgram();
+      bindDrawTextures();
+    }
+
     function resize(force) {
       var rect = container.getBoundingClientRect();
       var w = Math.max(1, Math.round(rect.width));
       var h = Math.max(1, Math.round(rect.height));
-      var d = dprCap();
-      var changed = force || cw !== w || ch !== h || dpr !== d ||
-        canvas.width !== Math.round(w * d) ||
-        canvas.height !== Math.round(h * d);
+      var d = dprCap(w, h);
+      var changed = force || cw !== w || ch !== h || dpr !== d;
       cw = w; ch = h; dpr = d;
       recalcBaseR();
       if (!changed) return false;
-      canvas.width = Math.round(w * d);
-      canvas.height = Math.round(h * d);
-      gl.viewport(0, 0, canvas.width, canvas.height);
+      applySize();
+      prevDirty = null;
       updateRects();
+      bakeFields();
       return true;
     }
 
@@ -485,31 +740,24 @@
       return tex;
     }
 
-    var pendingImages = 2;
-
     function imageDone() {
-      pendingImages--;
-      if (pendingImages > 0) return;
-      if (!topImg || !underImg) {
-        if (o.onError) o.onError('could not load the paintings');
+      if (!underImg) {
+        if (o.onError) o.onError('could not load the painting');
         return;
       }
-      topTex = makeTexture(gl.TEXTURE0);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, topImg);
-
-      underTex = makeTexture(gl.TEXTURE1);
+      underTex = makeTexture(gl.TEXTURE0);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, underImg);
-
       ready = true;
       canvas.style.visibility = 'visible';
+      useDrawProgram();
+      bindDrawTextures();
       updateRects();
-      draw();
+      draw(true);
       if (o.onReady) o.onReady(api);
     }
 
     /* `source` is one URL or a list in preference order. The first candidate the
-       browser can decode wins; a failed decode falls through to the next, which
-       is the same AVIF -> WebP -> JPEG order css/styles.css already uses. */
+       browser can decode wins; a failed decode falls through to the next. */
     function pickImage(source, onDone) {
       var list = typeof source === 'string' ? [source] : (source || []);
       if (!list.length) { onDone(null); return; }
@@ -527,65 +775,184 @@
       attempt();
     }
 
-    pickImage(o.top, function (img) { topImg = img; imageDone(); });
     pickImage(o.under, function (img) { underImg = img; imageDone(); });
 
-    /* ---- drawing -------------------------------------------------------- */
+    /* ---- the trail ------------------------------------------------------ */
 
-    function buildUniforms() {
-      var list = points;
-      var n = Math.min(list.length, pointCap);
-      var start = list.length - n;
-      for (var i = 0; i < n; i++) {
-        var pt = list[start + i];
-        var k = i * 4;
-        ptsBuf[k] = pt.x;
-        ptsBuf[k + 1] = pt.y;
-        ptsBuf[k + 2] = pt.t;
-        ptsBuf[k + 3] = pt.r;
+    function pushPoint(x, y, t, r) {
+      if (count < cap) {
+        var i = (head + count) % cap;
+        sx[i] = x; sy[i] = y; st[i] = t; sr[i] = r;
+        count++;
+      } else {
+        sx[head] = x; sy[head] = y; st[head] = t; sr[head] = r;
+        head = (head + 1) % cap;
       }
-      gl.uniform4fv(U.uPts, ptsBuf);
-      gl.uniform1i(U.uCount, n);
-    }
-
-    function draw() {
-      if (!ready || destroyed) return;
-      gl.uniform2f(U.uRes, cw, ch);
-      gl.uniform1f(U.uTime, clock());
-      buildUniforms();
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    }
-
-    function hasLiveTrail() {
-      if (fixedTime !== null) return false;
-      if (!points.length) return false;
-      var t = clock();
-      return (t - points[points.length - 1].t) < o.life;
     }
 
     function prune() {
       if (fixedTime !== null) return;
       var t = clock();
-      while (points.length && (t - points[0].t) > o.life) points.shift();
-      if (points.length > pointCap) points.splice(0, points.length - pointCap);
+      while (count && (t - st[head]) > o.life) {
+        head = (head + 1) % cap;
+        count--;
+      }
+    }
+
+    /* ---- drawing -------------------------------------------------------- */
+
+    function unionBox(a, b) {
+      if (!a) return b;
+      if (!b) return a;
+      return {
+        x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0),
+        x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1)
+      };
+    }
+
+    function addCircle(box, x, y, r) {
+      var x0 = x - r, y0 = y - r, x1 = x + r, y1 = y + r;
+      if (!box) return { x0: x0, y0: y0, x1: x1, y1: y1 };
+      if (x0 < box.x0) box.x0 = x0;
+      if (y0 < box.y0) box.y0 = y0;
+      if (x1 > box.x1) box.x1 = x1;
+      if (y1 > box.y1) box.y1 = y1;
+      return box;
+    }
+
+    /* Fills uPts/uCount and returns the CSS-px box the tear can touch. */
+    function buildUniforms() {
+      var box = null;
+      var n = 0;
+      var i, k, idx, r;
+      var t = clock();
+
+      if (fixedTime !== null) {
+        var start = Math.max(0, stillPts.length - cap);
+        for (i = start; i < stillPts.length; i++) {
+          var sp = stillPts[i];
+          r = radiusAt(sp.radius, sp.age);
+          k = n * 4;
+          ptsBuf[k] = sp.x; ptsBuf[k + 1] = sp.y; ptsBuf[k + 2] = r; ptsBuf[k + 3] = 0;
+          box = addCircle(box, sp.x, sp.y, r + DIRTY_PAD);
+          n++;
+        }
+      } else {
+        for (i = 0; i < count; i++) {
+          idx = (head + i) % cap;
+          r = radiusAt(sr[idx], t - st[idx]);
+          k = n * 4;
+          ptsBuf[k] = sx[idx]; ptsBuf[k + 1] = sy[idx]; ptsBuf[k + 2] = r;
+          ptsBuf[k + 3] = 0;
+          box = addCircle(box, sx[idx], sy[idx], r + DIRTY_PAD);
+          n++;
+        }
+      }
+
+      drawn = n;
+      if (U.uPts) gl.uniform4fv(U.uPts, ptsBuf);
+      if (U.uCount) gl.uniform1i(U.uCount, n);
+      return box;
+    }
+
+    function deviceBox(css) {
+      if (!css) return null;
+      var s = dpr * renderScale;
+      var x0 = Math.max(0, Math.floor(css.x0 * s));
+      var y0 = Math.max(0, Math.floor(css.y0 * s));
+      var x1 = Math.min(canvas.width, Math.ceil(css.x1 * s));
+      var y1 = Math.min(canvas.height, Math.ceil(css.y1 * s));
+      if (x1 <= x0 || y1 <= y0) return null;
+      return { x: x0, y: canvas.height - y1, w: x1 - x0, h: y1 - y0 };
+    }
+
+    /* `fullClear` is for the frozen/still path and for size changes: the whole
+       overlay is blanked, then only the tear's box is drawn. The live path
+       blanks just the union of this frame's and last frame's boxes, so a heal
+       that shrinks a circle still erases what the larger one painted. */
+    function draw(fullClear) {
+      if (!ready || destroyed || !underTex) return;
+
+      useDrawProgram();
+      if (U.uRes) gl.uniform2f(U.uRes, cw, ch);
+      var box = buildUniforms();
+      var union = unionBox(box, prevDirty);
+      var d = deviceBox(union);
+
+      if (fullClear) {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        if (!d) { prevDirty = null; return; }
+      }
+      if (!d) { prevDirty = box; return; }
+
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(d.x, d.y, d.w, d.h);
+      if (!fullClear) {
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      if (drawn > 0) gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      prevDirty = box;
     }
 
     function snooze() {
       if (running) { global.cancelAnimationFrame(rafId); running = false; }
+      lastFrame = 0;
     }
 
     function schedule() {
       if (running || destroyed || !visible) return;
       running = true;
+      lastFrame = 0;
       rafId = global.requestAnimationFrame(tick);
+    }
+
+    function hasLiveTrail() {
+      if (fixedTime !== null) return false;
+      if (!count) return false;
+      var t = clock();
+      return (t - st[(head + count - 1) % cap]) < o.life;
+    }
+
+    /* If frames are genuinely running long, render the tear coarser. Scaling
+       the canvas only softens the tear (the painting is CSS), so this is a
+       quality lever that never touches the hero art. One-off hitches and
+       software rasterizers (frames in the hundreds of ms) are ignored. */
+    function setRenderScale(s) {
+      if (Math.abs(s - renderScale) < 0.02) return;
+      renderScale = s;
+      applySize();
+      prevDirty = null;
+      draw(true);
+    }
+
+    function adapt(dt) {
+      if (!o.adaptive) return;
+      if (dt <= 0 || dt > 120) return;
+      if (dt > 24) { slowRun += 2; fastRun = 0; }
+      else if (dt < 15.5) { fastRun++; slowRun = Math.max(0, slowRun - 1); }
+      else { slowRun = Math.max(0, slowRun - 1); fastRun = 0; }
+
+      if (slowRun >= 10 && renderScale > o.minScale) {
+        setRenderScale(Math.max(o.minScale, renderScale * 0.85));
+        slowRun = 0;
+      } else if (fastRun >= 240 && renderScale < 1) {
+        setRenderScale(Math.min(1, renderScale / 0.85));
+        fastRun = 0;
+      }
     }
 
     function tick() {
       running = false;
       if (destroyed || !visible) return;
       if (!ready) return;
+      var t = now();
+      if (lastFrame) adapt(t - lastFrame);
+      lastFrame = t;
       prune();
-      draw();
+      draw(false);
       if (hasLiveTrail()) schedule();
     }
 
@@ -601,14 +968,16 @@
       var t = clock();
       var radius = meta.radius || baseR;
       if (meta.age !== undefined) {
-        points.push({ x: x, y: y, t: t - meta.age, r: radius });
-        if (points.length > pointCap) points.shift();
-        if (fixedTime !== null) { draw(); }
+        pushPoint(x, y, t - meta.age, radius);
+        if (fixedTime !== null) {
+          stillPts.push({ x: x, y: y, age: meta.age, radius: radius });
+          draw(true);
+        }
         return;
       }
       var prev = last;
       if (!prev) {
-        points.push({ x: x, y: y, t: t, r: radius });
+        pushPoint(x, y, t, radius);
         last = { x: x, y: y, time: t };
         schedule();
         return;
@@ -620,14 +989,13 @@
       var steps = Math.max(1, Math.round(dist / spacing));
       for (var i = 1; i <= steps; i++) {
         var f = i / steps;
-        points.push({
-          x: prev.x + dx * f,
-          y: prev.y + dy * f,
-          t: t - (1 - f) * 0.03,
-          r: radius
-        });
+        pushPoint(
+          prev.x + dx * f,
+          prev.y + dy * f,
+          t - (1 - f) * 0.03,
+          radius
+        );
       }
-      if (points.length > pointCap) points.splice(0, points.length - pointCap);
       last = { x: x, y: y, time: t };
       schedule();
     }
@@ -738,7 +1106,7 @@
     }
 
     function hideHint() {
-      var hint = document.getElementById('ripHint');
+      if (hint === null) hint = global.document.getElementById('ripHint') || false;
       if (hint) hint.classList.add('is-gone');
     }
 
@@ -747,7 +1115,7 @@
     var ro = null;
     function onResize() {
       if (resize()) {
-        if (ready) draw();
+        if (ready) draw(true);
         if (hasLiveTrail()) schedule();
       }
     }
@@ -767,7 +1135,7 @@
           snooze();
         } else if (ready) {
           prune();
-          draw();
+          draw(true);
           if (hasLiveTrail()) schedule();
         }
       }, { rootMargin: '120px' });
@@ -779,7 +1147,7 @@
         snooze();
       } else if (ready) {
         prune();
-        draw();
+        draw(true);
         if (hasLiveTrail()) schedule();
       }
     }
@@ -806,20 +1174,36 @@
 
       setOptions: function (next) {
         if (!next) return;
-        if (next.size !== undefined) { o.size = next.size; resize(true); }
-        if (next.life !== undefined) { o.life = next.life; gl.uniform1f(U.uLife, o.life); }
-        if (next.paper !== undefined) { o.paper = next.paper; gl.uniform1f(U.uPaperW, o.paper); }
-        if (next.topPos !== undefined) { o.topPos = next.topPos; updateRects(); }
+        useDrawProgram();
+        if (next.size !== undefined) { o.size = next.size; recalcBaseR(); }
+        if (next.life !== undefined) o.life = next.life;
+        if (next.paper !== undefined) {
+          o.paper = next.paper;
+          if (U.uPaperW) gl.uniform1f(U.uPaperW, o.paper);
+        }
         if (next.underPos !== undefined) { o.underPos = next.underPos; updateRects(); }
         if (next.paperColor !== undefined) {
           var c = hexToRgb(next.paperColor);
-          gl.uniform3f(U.uPaperCol, c[0], c[1], c[2]);
+          if (U.uPaperCol) gl.uniform3f(U.uPaperCol, c[0], c[1], c[2]);
         }
-        if (ready) draw();
+        if (next.adaptive !== undefined) o.adaptive = !!next.adaptive;
+        if (next.minScale !== undefined) {
+          o.minScale = Math.max(0.25, Math.min(1, next.minScale));
+        }
+        /* pin the raster scale (tests, demos, screenshots) */
+        if (next.scale !== undefined && ready) {
+          var target = Math.max(0.25, Math.min(1, next.scale));
+          if (Math.abs(target - renderScale) >= 0.02) {
+            renderScale = target;
+            applySize();
+            prevDirty = null;
+          }
+        }
+        if (ready) draw(true);
       },
 
       getMetrics: function () {
-        return { width: cw, height: ch, radius: baseR, dpr: dpr };
+        return { width: cw, height: ch, radius: baseR, dpr: dpr, scale: renderScale };
       },
 
       /* Everything the touch tests assert on. */
@@ -831,11 +1215,12 @@
           width: cw,
           height: ch,
           dpr: dpr,
+          scale: renderScale,
           radius: baseR,
           size: o.size,
           maxDpr: o.maxDpr,
           maxPoints: pointCap,
-          points: points.length,
+          points: fixedTime !== null ? stillPts.length : count,
           running: running,
           activePointer: activePointer,
           touchAction: o.touchAction || null
@@ -850,19 +1235,21 @@
       renderStill: function (list) {
         if (running) { global.cancelAnimationFrame(rafId); running = false; }
         fixedTime = 0;
-        points = (list || []).map(function (p) {
-          return { x: p.x, y: p.y, t: -(p.age || 0), r: p.radius || baseR };
+        stillPts = (list || []).map(function (p) {
+          return { x: p.x, y: p.y, age: p.age || 0, radius: p.radius || baseR };
         });
-        draw();
+        draw(true);
       },
 
       /* Back to the live pointer trail. */
       resume: function () {
         fixedTime = null;
-        points = [];
+        count = 0; head = 0;
+        stillPts = [];
         last = null;
         lastEvent = null;
-        draw();
+        prevDirty = null;
+        if (ready) draw(true);
       },
 
       destroy: function () {
@@ -879,10 +1266,13 @@
         if (io) io.disconnect();
         canvas.removeEventListener('webglcontextlost', onContextLost);
         if (gl) {
-          if (topTex) gl.deleteTexture(topTex);
           if (underTex) gl.deleteTexture(underTex);
-          gl.deleteBuffer(buffer);
-          gl.deleteProgram(program);
+          gl.deleteTexture(noiseTex);
+          gl.deleteTexture(warpTex);
+          gl.deleteFramebuffer(fbo);
+          gl.deleteBuffer(quad);
+          gl.deleteProgram(drawProgram);
+          if (bakeProgram) gl.deleteProgram(bakeProgram);
           var lose = gl.getExtension('WEBGL_lose_context');
           if (lose) lose.loseContext();
         }
@@ -901,8 +1291,8 @@
     }
 
     bindPointer();
-    resize();
-    draw();
+    resize(true);
+    draw(true);
 
     return api;
   }

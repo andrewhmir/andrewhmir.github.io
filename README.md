@@ -37,9 +37,12 @@ opened it.
   `background-position`. A direction-aware scrim keeps the copy side dark while
   the far side of the painting stays bright.
 - The hero is a WebGL torn-paper reveal ([`js/rip.js`](js/rip.js)) with no
-  dependencies. It reuses the hero's existing AVIF/WebP/JPEG files and one
-  under-painting, heals behind the pointer, and falls back to the CSS painting
-  when WebGL is unavailable.
+  dependencies. Its canvas is a transparent overlay over the panel's own CSS
+  art, so the tear only shades where it changes the picture: one under-painting
+  streams in, the tear heals behind the pointer, and the CSS painting is the
+  fallback whenever WebGL is unavailable. It keeps a small scissored draw and
+  backs the tear's raster off if frames run long, so the hero stays responsive
+  on weak GPUs.
 - [Lenis](js/vendor/) is vendored locally and adds the smooth wheel glide. Touch,
   the keyboard and reduced motion stay native, and clicking a nav link scrolls
   without changing the URL.

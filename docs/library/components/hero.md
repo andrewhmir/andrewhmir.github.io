@@ -25,10 +25,11 @@ Inside `.copy`: `<h1>` (the page's only h1), `.hero-title`, `.hero-line`, then
 `.actions` holding the `.btn--solid` "See the work →" and a plain `.btn`
 "Resume ↗".
 
-After the render, `initTornPaper()` mounts a WebGL canvas over the panel. The
-front painting is a sheet of paper that the pointer tears open to
-`files/fisherman.jpg`, then heals; the CSS painting is the fallback until the
-canvas is ready. Markup, renderer and styles are unchanged by the effect.
+After the render, `initTornPaper()` mounts a WebGL canvas over the panel. It is
+a transparent overlay: the front painting is the panel's own CSS art
+(`.stop::before`), and the canvas only paints the tear that opens it to
+`files/fisherman.jpg`, then heals. Markup, renderer and styles are unchanged by
+the effect.
 
 ## Adjust it
 
@@ -52,6 +53,9 @@ canvas is ready. Markup, renderer and styles are unchanged by the effect.
   behaviour, stands down for reduced motion, and exposes `window.Profile.tear`
   for probing. `js/rip.js` must load before `js/main.js` and after Lenis; the
   script order is guarded in `tests/page.test.mjs`.
+- The canvas is a transparent, premultiplied-alpha overlay and the front sheet
+  stays the panel's CSS art. `js/rip.js` must not load or sample the front
+  painting; `tests/page.test.mjs` guards that.
 
 ## Traps
 

@@ -802,16 +802,16 @@
   }
 
   /* The hero panel is a sheet of paper. js/rip.js tears it open to the painting
-     underneath and heals it behind the pointer; the CSS painting stays as the
-     fallback until the canvas is ready. The tear reads the same AVIF/WebP/JPEG
-     trio the stylesheet does, so the hero art is not downloaded twice. */
+     underneath and heals it behind the pointer. The canvas it mounts is a
+     transparent overlay: the front sheet is the panel's own CSS art
+     (css/styles.css → .stop::before), so the tear costs one small scissored
+     draw and the hero painting is never re-rastered. Only the under-painting is
+     loaded here. */
   function initTornPaper() {
     var hero = document.getElementById('top');
     if (!hero || !window.TornPaper) return;
     tearEffect = window.TornPaper.create(hero, {
-      top: ['files/painting-hero.avif', 'files/painting-hero.webp', 'files/painting-hero.jpg'],
       under: 'files/fisherman.jpg',
-      topPos: [0.5, 0.58],   /* PAN[0].pos */
       underPos: [0.5, 0.5],
       size: 0.11,
       life: 1.15,
