@@ -59,6 +59,22 @@
    the finger; extra fingers and scroll-cancelled strokes are ignored. Pass
    `touchAction: 'none'` on a non-scrolling, full-screen panel.
 
+   Weight
+   ------
+   The tear is a heavy brush, not a cursor sprite. A pointer sample sets a
+   target, and the frame loop walks the brush head toward it with a critically
+   damped spring: a flick drags the tear a little behind the hand, a stop lets
+   it glide in, and hand tremor is smoothed away. `weight` 0 tracks the pointer
+   exactly; 1 (the default) is the heavy hand. It costs two multiply-adds per
+   frame, and the tear can never trail more than about one radius behind the
+   cursor, so the mark always stays under the pointer.
+
+   Pointer events are captured on `window` and hit-tested against the panel's
+   own rectangle, so the tear still happens when the pointer is over something
+   that floats on top of the hero — the masthead, the rail, a badge, the copy —
+   instead of only over the panel's bare background. A real control (link,
+   button, input) still wins a press; a tap is a navigation, not a smear.
+
    No dependencies. WebGL1, with a slower non-baked fallback if the framebuffer
    bake is unavailable. Falls back silently: if WebGL or the shader fails,
    `create` returns null and the page keeps its painted art.
@@ -388,6 +404,7 @@
       touchScale: 1.25,          // touch only: the finger needs a wider tear
       adaptive: true,            // back the raster scale off if frames run long
       minScale: 0.65,
+      weight: 1,                 // 0 = track the pointer, 1 = heavy brush
       touchAction: 'pan-y',
       interactive: true,
       respectReducedMotion: true,
@@ -574,9 +591,21 @@
     var underImg = null, underTex = null;
     var ready = false, destroyed = false;
     var rafId = 0, running = false;
-    var last = null;              // last live pointer sample
-    var lastEvent = null;
-    var activePointer = null;
+    var last = null;              // last tear sample, for stroke continuity
+    var activePointer = null;     // the touch pointer that owns the stroke
+    /* The weighted brush: the pointer sets `target` and each frame the head
+       eases toward it with a critically damped spring. The lag is the weight,
+       the damping is the smoothness. */
+    var target = { x: 0, y: 0 };
+    var brush = { x: 0, y: 0, vx: 0, vy: 0, live: false };
+    var pointerInside = false;
+    var pointerTouch = false;
+    var pressing = false;         // a press owns the stroke until release
+    var brushSpeed = 0;           // smoothed head speed in px/s (radius lever)
+    var brushLag = 0;             // drawn distance behind the pointer, px
+    var viewRect = null;          // cached canvas rect for the pointer hit-test
+    var rectDirty = true;
+    var rectAt = 0;
     var visible = true;
     var prevDirty = null;         // CSS-px { x0, y0, x1, y1 } of the last frame
     var lastFrame = 0, slowRun = 0, fastRun = 0;
@@ -598,6 +627,66 @@
       var grow = smoothstep(0, 0.03, age);
       var keep = 1 - smoothstep(0.62, 1, u);
       return base * grow * (0.08 + 0.92 * keep);
+    }
+
+    /* One physics step for the weighted brush. Critically damped, so it never
+       overshoots and never hums: ω is the stiffness, and the response time is
+       about 1/ω. Touch gets a stiffer follow so a finger still feels attached
+       to the paper; `weight` 0 collapses the spring into a direct follow. */
+    function stepBrush(dt) {
+      if (!brush.live) return false;
+      var w = o.weight;
+      w = w < 0 ? 0 : (w > 1 ? 1 : w);
+      var omega = pointerTouch ? 58 : 34;
+      omega += (140 - omega) * (1 - w);
+      var k = omega * omega;
+      var damp = 2 * omega;
+
+      /* Fixed-ish substeps keep the explicit integrator stable when a frame is
+         long (a hitch, a slow GPU) without making the common 16 ms frame do
+         more than one step. */
+      var left = Math.min(dt, 0.05);
+      while (left > 1e-4) {
+        var h = left > 1 / 120 ? 1 / 120 : left;
+        var ax = k * (target.x - brush.x) - damp * brush.vx;
+        var ay = k * (target.y - brush.y) - damp * brush.vy;
+        brush.vx += ax * h;
+        brush.vy += ay * h;
+        brush.x += brush.vx * h;
+        brush.y += brush.vy * h;
+        left -= h;
+      }
+
+      var dx = target.x - brush.x;
+      var dy = target.y - brush.y;
+      var lag = Math.sqrt(dx * dx + dy * dy);
+      /* The cursor stays inside the tear it is making: a very fast flick may
+         drag the head at most about one radius behind the pointer. */
+      var maxLag = baseR * 0.85;
+      if (lag > maxLag) {
+        var s = maxLag / lag;
+        brush.x = target.x - dx * s;
+        brush.y = target.y - dy * s;
+        dx = target.x - brush.x;
+        dy = target.y - brush.y;
+        lag = maxLag;
+      }
+
+      var v = Math.sqrt(brush.vx * brush.vx + brush.vy * brush.vy);
+      brushSpeed += (v - brushSpeed) * Math.min(1, dt * 6);
+
+      if (v < 6 && lag < 1) {
+        brush.x = target.x;
+        brush.y = target.y;
+        brush.vx = 0;
+        brush.vy = 0;
+        brushSpeed = 0;
+        brushLag = 0;
+        brush.live = false;
+      } else {
+        brushLag = lag;
+      }
+      return true;
     }
 
     /* ---- size and cover rectangles ------------------------------------- */
@@ -716,7 +805,13 @@
       var changed = force || cw !== w || ch !== h || dpr !== d;
       cw = w; ch = h; dpr = d;
       recalcBaseR();
+      rectDirty = true;
       if (!changed) return false;
+      /* the pointer's local coordinates move with the panel: drop any stroke
+         that was in flight rather than gliding it to a stale point */
+      pointerInside = false;
+      brush.live = false;
+      last = null;
       applySize();
       prevDirty = null;
       updateRects();
@@ -905,7 +1000,6 @@
     function schedule() {
       if (running || destroyed || !visible) return;
       running = true;
-      lastFrame = 0;
       rafId = global.requestAnimationFrame(tick);
     }
 
@@ -949,18 +1043,48 @@
       if (destroyed || !visible) return;
       if (!ready) return;
       var t = now();
-      if (lastFrame) adapt(t - lastFrame);
+      var gap = lastFrame ? (t - lastFrame) : 16.7;
+      /* A long idle (hidden tab, panel off screen, no frames requested) is not
+         a slow frame; a hitch of a few hundred ms is. */
+      if (gap < 0 || gap > 250) gap = 16.7;
+      adapt(gap);
       lastFrame = t;
+      if (stepBrush(gap / 1000)) {
+        /* Less speed widening than a cursor sprite: the mark stays a similar
+           thickness however hard the hand is thrown, which reads as weight. */
+        var radius = baseR * (0.92 + 0.14 * Math.min(brushSpeed / 2200, 1));
+        splat(brush.x, brush.y, { radius: radius });
+      }
       prune();
       draw(false);
-      if (hasLiveTrail()) schedule();
+      if (brush.live || hasLiveTrail()) schedule();
     }
 
     /* ---- pointer -------------------------------------------------------- */
 
-    function localPoint(e, rect) {
-      rect = rect || canvas.getBoundingClientRect();
-      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    /* The listeners live on window and this is the hit-test that keeps the
+       tear to the panel: an overlay element on top of the hero would otherwise
+       swallow the pointer before the panel ever saw it. The rect is cached and
+       refreshed on scroll/resize (and at most twice a second), so a move does
+       not force a layout read on every pointer event. */
+    function canvasRect() {
+      var t = now();
+      if (!viewRect || rectDirty || (t - rectAt) > 500) {
+        viewRect = canvas.getBoundingClientRect();
+        rectDirty = false;
+        rectAt = t;
+      }
+      return viewRect;
+    }
+
+    function pointerLocal(e) {
+      var rect = canvasRect();
+      var x = e.clientX - rect.left;
+      var y = e.clientY - rect.top;
+      return {
+        x: x, y: y,
+        inside: x >= 0 && y >= 0 && x <= rect.width && y <= rect.height
+      };
     }
 
     function splat(x, y, meta) {
@@ -985,7 +1109,11 @@
       var dx = x - prev.x, dy = y - prev.y;
       var dist = Math.sqrt(dx * dx + dy * dy);
       var spacing = Math.max(16, baseR * 0.30);
-      if (dist < 3) { last.x = x; last.y = y; return; }
+      /* Keep `last` on the last point actually emitted: a slow drag then
+         leaves a point every few pixels instead of refreshing the anchor under
+         itself and never tearing (the old sample-based anchor let a tear fade
+         out under a hand moving slower than 3 px per frame). */
+      if (dist < 3) return;
       var steps = Math.max(1, Math.round(dist / spacing));
       for (var i = 1; i <= steps; i++) {
         var f = i / steps;
@@ -1004,35 +1132,47 @@
       return e.pointerType === 'touch' || e.pointerType === 'pen';
     }
 
-    /* One pointer sample; a fast flick widens the tear a little. */
-    function samplePointer(e, rect) {
-      var p = localPoint(e, rect);
-      var t = clock();
-      var speed = 0;
-      if (lastEvent) {
-        var dt = Math.max(0.001, t - lastEvent.time);
-        var dx = p.x - lastEvent.x, dy = p.y - lastEvent.y;
-        speed = Math.sqrt(dx * dx + dy * dy) / dt;
-      }
-      lastEvent = { x: p.x, y: p.y, time: t };
-      var radius = baseR * (0.82 + 0.30 * Math.min(speed / 2200, 1));
-      splat(p.x, p.y, { radius: radius });
-    }
-
+    /* Everything the tear needs from a pointer is a target: the physics loop
+       turns the target into smooth, spaced samples. */
     function onPointerMove(e) {
-      if (reduced) return;
+      if (reduced || fixedTime !== null) return;
       /* Touch only exists while the finger is down: a second finger and any
          move that is not part of the active stroke are ignored. Mouse and pen
          keep their hover trail. */
       if (isTouchPointer(e) && e.pointerId !== activePointer) return;
-      /* Coalesced events keep a 120 Hz screen smooth and cost nothing on a
-         60 Hz one (they are just the samples the browser already took). */
-      var batch = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
-      if (!batch || !batch.length) batch = [e];
-      /* one layout read per event, then reuse it for every coalesced sample */
-      var rect = canvas.getBoundingClientRect();
-      for (var i = 0; i < batch.length; i++) samplePointer(batch[i], rect);
+      var p = pointerLocal(e);
+      if (!p.inside) {
+        if (pointerInside) leave();
+        return;
+      }
+      /* Coalesced events are the samples the browser already took; the newest
+         one is where the hand is, and the spring smooths the rest. */
+      pointerTouch = isTouchPointer(e);
+      if (!pointerInside) {
+        /* First sample inside: open the tear under the cursor immediately,
+           then let the weighted head take over. */
+        pointerInside = true;
+        last = null;
+        brush.x = p.x; brush.y = p.y;
+        brush.vx = 0; brush.vy = 0;
+        brushSpeed = 0;
+        brushLag = 0;
+        target.x = p.x; target.y = p.y;
+        brush.live = false;
+        splat(p.x, p.y, { radius: baseR * 0.9 });
+      } else {
+        target.x = p.x;
+        target.y = p.y;
+        brush.live = true;
+        schedule();
+      }
       hideHint();
+    }
+
+    function leave() {
+      pointerInside = false;
+      last = null;
+      if (brush.live || hasLiveTrail()) schedule();
     }
 
     /* A tap on a link or button is a navigation, not a smear: let the control
@@ -1041,43 +1181,62 @@
       while (node && node !== container) {
         var tag = node.tagName;
         if (tag === 'A' || tag === 'BUTTON' || tag === 'INPUT' ||
-          tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'LABEL' ||
-          node.hasAttribute('data-no-tear')) {
+          tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'LABEL') {
           return true;
         }
+        if (node.hasAttribute && node.hasAttribute('data-no-tear')) return true;
         node = node.parentNode;
       }
       return false;
     }
 
     function onPointerDown(e) {
-      if (reduced) return;
+      if (reduced || fixedTime !== null) return;
+      var p = pointerLocal(e);
+      if (!p.inside) return;
+      var touch = isTouchPointer(e);
+      if (touch && activePointer !== null) return;       // ignore extra fingers
+      /* A real control wins the press; hover moves still tear under it. */
       if (isInteractiveTarget(e.target)) return;
-      if (isTouchPointer(e)) {
-        if (activePointer !== null) return;       // ignore extra fingers
-        activePointer = e.pointerId;
-      }
-      var p = localPoint(e);
-      var radius = baseR * (e.pointerType === 'touch' ? 1.15 : 0.9);
-      /* start a fresh stroke so a tap opens a hole instead of being swallowed
-         by the distance check against the previous sample */
+      pointerTouch = touch;
+      if (touch) activePointer = e.pointerId;
+      pressing = true;
+      pointerInside = true;
+      /* fresh contact: put the head on the press point, then glide from it */
       last = null;
-      lastEvent = { x: p.x, y: p.y, time: clock() };
-      splat(p.x, p.y, { radius: radius });
+      brush.x = p.x; brush.y = p.y;
+      brush.vx = 0; brush.vy = 0;
+      brushSpeed = 0;
+      brushLag = 0;
+      target.x = p.x; target.y = p.y;
+      brush.live = false;
+      splat(p.x, p.y, { radius: baseR * (touch ? 1.15 : 0.9) });
       hideHint();
     }
 
     function endStroke(e) {
+      if (fixedTime !== null) return;
       if (isTouchPointer(e) && e.pointerId !== activePointer) return;
+      if (!pressing) return;            // the press belonged to a control
+      pressing = false;
       /* close on the exact release point: touch move events can trail a frame
          behind the finger */
-      if (last) {
-        var p = localPoint(e);
+      var p = pointerLocal(e);
+      if (p.inside) {
+        target.x = p.x; target.y = p.y;
         splat(p.x, p.y, { radius: baseR * 0.85 });
+        brush.x = p.x; brush.y = p.y;
+        brush.vx = 0; brush.vy = 0;
+        brushSpeed = 0;
+        brushLag = 0;
       }
-      if (isTouchPointer(e)) activePointer = null;
+      brush.live = false;
       last = null;
-      lastEvent = null;
+      if (isTouchPointer(e)) {
+        pointerInside = false;
+        activePointer = null;
+      }
+      if (!p.inside) pointerInside = false;
     }
 
     function onPointerCancel(e) {
@@ -1085,24 +1244,22 @@
       /* the browser took the gesture for scrolling: drop the stroke, let the
          tear already opened heal */
       if (isTouchPointer(e)) activePointer = null;
+      pressing = false;
+      pointerInside = false;
+      brush.live = false;
       last = null;
-      lastEvent = null;
-    }
-
-    function onPointerLeave() {
-      last = null;
-      lastEvent = null;
     }
 
     var pointerBound = false;
     function bindPointer() {
       if (pointerBound || !o.interactive || reduced) return;
       pointerBound = true;
-      container.addEventListener('pointermove', onPointerMove, { passive: true });
-      container.addEventListener('pointerdown', onPointerDown, { passive: true });
-      container.addEventListener('pointerup', endStroke, { passive: true });
-      container.addEventListener('pointerleave', onPointerLeave, { passive: true });
-      container.addEventListener('pointercancel', onPointerCancel, { passive: true });
+      /* On window, not on the panel: the masthead, the rail and anything else
+         that floats over the hero would otherwise eat the pointer. */
+      global.addEventListener('pointermove', onPointerMove, { passive: true });
+      global.addEventListener('pointerdown', onPointerDown, { passive: true });
+      global.addEventListener('pointerup', endStroke, { passive: true });
+      global.addEventListener('pointercancel', onPointerCancel, { passive: true });
     }
 
     function hideHint() {
@@ -1119,11 +1276,16 @@
         if (hasLiveTrail()) schedule();
       }
     }
+    function onScroll() {
+      rectDirty = true;
+    }
     if (global.ResizeObserver) {
       ro = new ResizeObserver(onResize);
       ro.observe(container);
     }
     global.addEventListener('resize', onResize);
+    /* The hero moves with the page: a scroll changes the cached hit-test rect. */
+    global.addEventListener('scroll', onScroll, { passive: true });
 
     /* A full-screen shader scrolled out of view should cost nothing: stop the
        loop while the panel is off screen and redraw when it comes back. */
@@ -1190,6 +1352,10 @@
         if (next.minScale !== undefined) {
           o.minScale = Math.max(0.25, Math.min(1, next.minScale));
         }
+        if (next.weight !== undefined) {
+          var w = Number(next.weight);
+          o.weight = isFinite(w) ? Math.max(0, Math.min(1, w)) : 1;
+        }
         /* pin the raster scale (tests, demos, screenshots) */
         if (next.scale !== undefined && ready) {
           var target = Math.max(0.25, Math.min(1, next.scale));
@@ -1222,6 +1388,14 @@
           maxPoints: pointCap,
           points: fixedTime !== null ? stillPts.length : count,
           running: running,
+          weight: o.weight,
+          pointerInside: pointerInside,
+          brushLive: brush.live,
+          drawLag: brushLag,
+          lag: pointerInside
+            ? Math.sqrt((target.x - brush.x) * (target.x - brush.x) +
+              (target.y - brush.y) * (target.y - brush.y))
+            : 0,
           activePointer: activePointer,
           touchAction: o.touchAction || null
         };
@@ -1247,7 +1421,12 @@
         count = 0; head = 0;
         stillPts = [];
         last = null;
-        lastEvent = null;
+        pointerInside = false;
+        pressing = false;
+        brush.live = false;
+        brush.vx = 0; brush.vy = 0;
+        brushSpeed = 0;
+        brushLag = 0;
         prevDirty = null;
         if (ready) draw(true);
       },
@@ -1257,12 +1436,12 @@
         if (running) { global.cancelAnimationFrame(rafId); running = false; }
         if (ro) ro.disconnect();
         global.removeEventListener('resize', onResize);
+        global.removeEventListener('scroll', onScroll);
         global.document.removeEventListener('visibilitychange', onVisibility);
-        container.removeEventListener('pointermove', onPointerMove);
-        container.removeEventListener('pointerdown', onPointerDown);
-        container.removeEventListener('pointerup', endStroke);
-        container.removeEventListener('pointerleave', onPointerLeave);
-        container.removeEventListener('pointercancel', onPointerCancel);
+        global.removeEventListener('pointermove', onPointerMove);
+        global.removeEventListener('pointerdown', onPointerDown);
+        global.removeEventListener('pointerup', endStroke);
+        global.removeEventListener('pointercancel', onPointerCancel);
         if (io) io.disconnect();
         canvas.removeEventListener('webglcontextlost', onContextLost);
         if (gl) {

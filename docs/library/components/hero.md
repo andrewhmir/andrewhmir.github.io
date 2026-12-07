@@ -40,6 +40,7 @@ the effect.
 | The two actions | the `actions` markup in `/* 0 — hero */`; the resume URL is `P.social[0]` | click both; resume opens `social[0].url` |
 | Hero height, padding, alignment | `.stop--hero`, `.stop--hero .stop-in`, `.copy` | screenshot 1280×704 and 390×844 |
 | Name size or weight | `h1` in the `── Type` section of `css/styles.css` | screenshot 390×844; the longest title must not overflow |
+| How heavy the tear feels | `weight` in `initTornPaper()` (`js/main.js`) — 0 tracks the pointer exactly, 1 is the default heavy brush | drag slowly across the hero: the tear trails the cursor, then glides in when it stops |
 | The hero's place in page order | `/* 0 — hero */` is the first `out.push` in `render()` | the hero has no rail entry |
 
 ## Invariants
@@ -56,6 +57,9 @@ the effect.
 - The canvas is a transparent, premultiplied-alpha overlay and the front sheet
   stays the panel's CSS art. `js/rip.js` must not load or sample the front
   painting; `tests/page.test.mjs` guards that.
+- Pointer listeners live on `window` and hit-test the panel's rectangle, so the
+  tear also works under the masthead, the rail and the copy. A press on a real
+  control is still the control's; hover moves tear under it.
 
 ## Traps
 

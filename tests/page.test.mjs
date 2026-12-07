@@ -36,6 +36,10 @@ assert.match(read('js/rip.js'), /alpha: true/);
 assert.match(read('js/rip.js'), /premultipliedAlpha: true/);
 assert.doesNotMatch(read('js/rip.js'), /painting-hero/);
 assert.doesNotMatch(js, /top:\s*\[/, 'the tear must not load the front painting');
+// The tear is captured on window and hit-tested against the panel, so an
+// element floating over the hero (masthead, rail, copy) cannot swallow it.
+assert.match(read('js/rip.js'), /global\.addEventListener\('pointermove'/);
+assert.match(read('js/rip.js'), /weight: 1/);
 assert.match(html, /<main id="page" class="page"><\/main>/);
 assert.match(html, /<div class="dialog" id="dialog" hidden>/);
 assert.match(html, /role="dialog"/);

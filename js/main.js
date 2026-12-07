@@ -806,7 +806,9 @@
      transparent overlay: the front sheet is the panel's own CSS art
      (css/styles.css → .stop::before), so the tear costs one small scissored
      draw and the hero painting is never re-rastered. Only the under-painting is
-     loaded here. */
+     loaded here. The tear follows a weighted brush (so it has a little mass)
+     and its pointer listeners are on window, so it still tears when the cursor
+     is over the masthead or the rail. */
   function initTornPaper() {
     var hero = document.getElementById('top');
     if (!hero || !window.TornPaper) return;
@@ -816,6 +818,7 @@
       size: 0.11,
       life: 1.15,
       paper: 11,
+      weight: 1,
       zIndex: -1
     });
   }

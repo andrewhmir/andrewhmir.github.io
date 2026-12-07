@@ -40,9 +40,12 @@ opened it.
   dependencies. Its canvas is a transparent overlay over the panel's own CSS
   art, so the tear only shades where it changes the picture: one under-painting
   streams in, the tear heals behind the pointer, and the CSS painting is the
-  fallback whenever WebGL is unavailable. It keeps a small scissored draw and
-  backs the tear's raster off if frames run long, so the hero stays responsive
-  on weak GPUs.
+  fallback whenever WebGL is unavailable. The tear follows a weighted brush with
+  a little mass — it drags behind a flick, glides in when you stop — and it tears
+  even when the cursor is over the masthead or the rail, because the pointer is
+  captured on `window` and hit-tested against the panel. It keeps a small
+  scissored draw and backs the tear's raster off if frames run long, so the hero
+  stays responsive on weak GPUs.
 - [Lenis](js/vendor/) is vendored locally and adds the smooth wheel glide. Touch,
   the keyboard and reduced motion stay native, and clicking a nav link scrolls
   without changing the URL.
