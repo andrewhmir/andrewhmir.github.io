@@ -1,0 +1,8 @@
+# andrewhmir.github.io — everything here is public and meant to be indexed.
+# The page is rendered by js/main.js; sitemap.xml and the JSON-LD in
+# index.html are what describe it before that render pass. See README,
+# "Search visibility".
+User-agent: *
+Allow: /
+
+Sitemap: https://andrewhmir.github.io/sitemap.xml

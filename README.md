@@ -86,6 +86,41 @@ GitHub Pages serves the repository root from `main`: there is no pipeline and no
 build, so pushing the working tree publishes it. `.nojekyll` stops Jekyll from
 processing the files.
 
+## Search visibility
+
+The page is rendered by `js/main.js`, so a crawler sees an empty `#page` until
+it runs the renderer. These files describe the page before — and without — that
+pass:
+
+| File | What it does |
+|---|---|
+| `robots.txt` | Allows the whole site and points at the sitemap. |
+| `sitemap.xml` | The one indexable URL, the homepage. No `<lastmod>`: there is no build step, so it could only go stale. |
+| `index.html`, `application/ld+json` | A `WebSite` ← `ProfilePage` → `Person` graph. `Person.sameAs` is the point: it ties this page to the LinkedIn and GitHub profiles that already answer for the name. |
+| `indexnow-2026-12-08.txt` | IndexNow key for Bing. After pushing new content, ping `https://api.indexnow.org/indexnow` with this key and the URL. |
+
+`npm test` runs `tests/seo.test.mjs`, which fails if the graph drifts from
+`PORTFOLIO`, if a file disappears, or if the head's title/description/canonical
+stop agreeing.
+
+### First-run steps (owner only)
+
+1. **Search Console** — <https://search.google.com/search-console> → *Add
+   property* → *URL prefix* → `https://andrewhmir.github.io/` → *HTML tag*.
+   Paste the `google-site-verification` meta tag into `index.html`'s `<head>`
+   (the comment there marks the spot), push, then click *Verify*. Then submit
+   `sitemap.xml` under *Sitemaps*, and use *URL inspection → Request indexing*
+   for the homepage.
+2. **LinkedIn** — add `https://andrewhmir.github.io/` to *Contact info →
+   Website*. The LinkedIn profile already ranks for the name, so a link from it
+   is the strongest crawl path this site can get.
+3. **Bing Webmaster Tools** (optional) — <https://www.bing.com/webmasters>;
+   import from Search Console, or submit the sitemap there.
+
+After *Request indexing*, first indexing usually takes a few days. Check with
+`site:andrewhmir.github.io`; that query returning the page is the signal that
+the name-plus-portfolio query has a chance.
+
 ## Design notes
 
 - **Two paintings, not one.** A single painting repeated down the page reads as

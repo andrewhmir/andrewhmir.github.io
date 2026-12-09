@@ -4,18 +4,74 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Andrew Alangcao</title>
+  <title>Andrew Alangcao — Software Engineer | Portfolio</title>
 
-  <meta name="description" content="Andrew Alangcao — Software Engineer. Robotics, biometrics, and applied AI projects, with awards from national and international competitions.">
+  <meta name="description" content="Andrew Alangcao — Software Engineer. Portfolio of robotics, biometrics and applied AI projects, with awards from national and international competitions.">
+  <meta name="author" content="Andrew Alangcao">
+  <meta name="robots" content="index, follow, max-image-preview:large">
   <meta name="theme-color" content="#080c0e">
   <link rel="canonical" href="https://andrewhmir.github.io/">
+
+  <!-- Structured data. The page is rendered by js/main.js, so this is what a
+       crawler can read before it renders anything: who the page is about, what
+       the site is called, and — through `sameAs` — which profiles elsewhere
+       already answer for the name. The values mirror PORTFOLIO in js/data.js;
+       tests/seo.test.mjs fails on drift. JSON-LD is data, not a runtime load,
+       so it is allowed by the no-third-party rule that governs resources. -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "@id": "https://andrewhmir.github.io/#website",
+        "url": "https://andrewhmir.github.io/",
+        "name": "Andrew Alangcao — Portfolio",
+        "alternateName": "Andrew Alangcao",
+        "description": "The portfolio of Andrew Alangcao, Software Engineer.",
+        "inLanguage": "en",
+        "publisher": { "@id": "https://andrewhmir.github.io/#person" }
+      },
+      {
+        "@type": "ProfilePage",
+        "@id": "https://andrewhmir.github.io/#profilepage",
+        "url": "https://andrewhmir.github.io/",
+        "name": "Andrew Alangcao — Software Engineer",
+        "isPartOf": { "@id": "https://andrewhmir.github.io/#website" },
+        "mainEntity": { "@id": "https://andrewhmir.github.io/#person" },
+        "inLanguage": "en"
+      },
+      {
+        "@type": "Person",
+        "@id": "https://andrewhmir.github.io/#person",
+        "name": "Andrew Alangcao",
+        "url": "https://andrewhmir.github.io/",
+        "jobTitle": "Software Engineer",
+        "description": "Software Engineer working on robotics, biometrics and applied AI, with awards from national and international competitions.",
+        "image": "https://andrewhmir.github.io/files/profile.jpg",
+        "mainEntityOfPage": { "@id": "https://andrewhmir.github.io/#profilepage" },
+        "knowsAbout": ["Robotics", "Biometrics", "Applied AI", "Software Engineering"],
+        "alumniOf": { "@type": "EducationalOrganization", "name": "San Beda College Alabang" },
+        "sameAs": [
+          "https://www.linkedin.com/in/andrew-alangcao/",
+          "https://github.com/andrewhmir"
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <!-- Search Console: when verifying the URL-prefix property, paste the
+       `google-site-verification` meta tag here, push, then click Verify.
+       Steps are in README, "Search visibility". -->
 
   <!-- Open Graph / social preview -->
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Andrew Alangcao">
   <meta property="og:url" content="https://andrewhmir.github.io/">
-  <meta property="og:title" content="Andrew Alangcao — Software Engineer">
-  <meta property="og:description" content="Robotics, biometrics, and applied AI projects, with awards from national and international competitions.">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:title" content="Andrew Alangcao — Software Engineer | Portfolio">
+  <meta property="og:description" content="Andrew Alangcao — Software Engineer. Portfolio of robotics, biometrics and applied AI projects, with awards from national and international competitions.">
   <meta property="og:image" content="https://andrewhmir.github.io/files/og-card.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">

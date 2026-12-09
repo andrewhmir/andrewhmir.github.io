@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- One indexable URL: the page is a single document, and in-page anchors
+     (#about, #work) are sections of it, not separate pages. No <lastmod>:
+     there is no build step to keep the date honest, and an inaccurate
+     <lastmod> is ignored at best. See README, "Search visibility". -->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://andrewhmir.github.io/</loc>
+  </url>
+</urlset>
